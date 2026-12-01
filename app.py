@@ -4,6 +4,7 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 import proxy_server
 from flora.provider import (
@@ -253,22 +254,17 @@ async def health():
     flora_ok = is_flora_ready()
     whitelist_ok = is_whitelist_ready()
 
-    if not gfwlist_ok:
-        return Response(
-            status_code=503,
-            content={
-                "status": "degraded",
-                "gfwlist_pac": False,
-                "flora_pac": flora_ok,
-                "whitelist_pac": whitelist_ok,
-            },
-        )
-    return {
-        "status": "ok",
-        "gfwlist_pac": True,
-        "flora_pac": flora_ok,
-        "whitelist_pac": whitelist_ok,
-    }
+    # JSONResponse is required here: a plain Response would call .encode() on
+    # the dict and raise, turning the degraded path into a 500.
+    return JSONResponse(
+        status_code=200 if gfwlist_ok else 503,
+        content={
+            "status": "ok" if gfwlist_ok else "degraded",
+            "gfwlist_pac": gfwlist_ok,
+            "flora_pac": flora_ok,
+            "whitelist_pac": whitelist_ok,
+        },
+    )
 
 
 @app.get("/rules.json")
@@ -281,7 +277,7 @@ async def get_rules(
     if source == "whitelist":
         domains = get_whitelist_domains()
         if domains is None:
-            return Response(
+            return JSONResponse(
                 status_code=503,
                 content={"error": "Whitelist data not yet ready"},
             )
@@ -304,7 +300,7 @@ async def get_rules(
     # Default: remote/gfwlist
     data = get_gfwlist_rules()
     if data is None:
-        return Response(
+        return JSONResponse(
             status_code=503,
             content={"error": "Remote PAC rules not yet ready"},
         )
