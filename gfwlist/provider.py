@@ -63,6 +63,19 @@ def _inject_proxy(content: str, proxy: str) -> str:
 # ---------------------------------------------------------------------------
 # Data sources
 # ---------------------------------------------------------------------------
+_PAC_MARKER = "FindProxyForURL"
+
+
+def _looks_like_pac(content: str) -> bool:
+    """Cheap check that a body is a PAC and not an error page.
+
+    A captive portal or proxy error page answers 200 with HTML, and caching
+    that would serve HTML as a PAC while /health still reported healthy.
+    FindProxyForURL is the one function every PAC defines.
+    """
+    return bool(content) and _PAC_MARKER in content
+
+
 def _build_client() -> httpx.AsyncClient:
     kwargs: dict = {"timeout": 30.0}
     if FETCH_PROXY:
@@ -75,6 +88,14 @@ async def _fetch_remote() -> str | None:
         async with _build_client() as client:
             resp = await client.get(REMOTE_PAC_URL)
             resp.raise_for_status()
+            if not _looks_like_pac(resp.text):
+                logger.warning(
+                    "Remote response rejected: no %s in %d bytes from %s",
+                    _PAC_MARKER,
+                    len(resp.text),
+                    REMOTE_PAC_URL,
+                )
+                return None
             logger.info("Fetched remote PAC (%d bytes)", len(resp.text))
             return resp.text
     except Exception as e:
@@ -91,8 +112,14 @@ async def _read_redis() -> str | None:
     try:
         data = await _redis.get(GFWLIST_REDIS_KEY)
         if data:
-            logger.info("Loaded PAC from Redis (%d bytes)", len(data))
-            return data.decode("utf-8")
+            text = data.decode("utf-8")
+            if not _looks_like_pac(text):
+                # A value written by an older build before fetch validation
+                # existed: treat it as a miss so it gets overwritten.
+                logger.warning("Redis PAC rejected: no %s in cached value", _PAC_MARKER)
+                return None
+            logger.info("Loaded PAC from Redis (%d bytes)", len(text))
+            return text
         logger.info("Redis key %s not found", GFWLIST_REDIS_KEY)
     except Exception:
         logger.exception("Redis read failed")

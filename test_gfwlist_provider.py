@@ -66,5 +66,67 @@ class RefreshThrottleTests(unittest.TestCase):
         create_task.assert_called_once()
 
 
+class _FakeResponse:
+    def __init__(self, text: str, status_code: int = 200) -> None:
+        self.text = text
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _FakeClient:
+    def __init__(self, response: _FakeResponse) -> None:
+        self._response = response
+
+    async def __aenter__(self) -> "_FakeClient":
+        return self
+
+    async def __aexit__(self, *_exc) -> bool:
+        return False
+
+    async def get(self, _url: str) -> _FakeResponse:
+        return self._response
+
+
+class _FakeRedis:
+    def __init__(self, value: bytes | None) -> None:
+        self._value = value
+
+    async def get(self, _key: str) -> bytes | None:
+        return self._value
+
+
+PAC_BODY = "function FindProxyForURL(url, host) { return 'DIRECT'; }"
+
+
+class FetchValidationTests(unittest.IsolatedAsyncioTestCase):
+    """An upstream error page must not be cached as a PAC."""
+
+    async def test_rejects_non_pac_body(self):
+        client = _FakeClient(_FakeResponse("<html><body>login required</body></html>"))
+        with patch.object(provider, "_build_client", return_value=client):
+            self.assertIsNone(await provider._fetch_remote())
+
+    async def test_rejects_empty_body(self):
+        client = _FakeClient(_FakeResponse(""))
+        with patch.object(provider, "_build_client", return_value=client):
+            self.assertIsNone(await provider._fetch_remote())
+
+    async def test_accepts_pac_body(self):
+        client = _FakeClient(_FakeResponse(PAC_BODY))
+        with patch.object(provider, "_build_client", return_value=client):
+            self.assertEqual(await provider._fetch_remote(), PAC_BODY)
+
+    async def test_redis_value_is_validated(self):
+        with patch.object(provider, "_redis", _FakeRedis(b"<html>nope</html>")):
+            self.assertIsNone(await provider._read_redis())
+
+    async def test_redis_pac_value_is_accepted(self):
+        with patch.object(provider, "_redis", _FakeRedis(PAC_BODY.encode())):
+            self.assertEqual(await provider._read_redis(), PAC_BODY)
+
+
 if __name__ == "__main__":
     unittest.main()

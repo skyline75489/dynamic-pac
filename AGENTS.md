@@ -14,7 +14,7 @@ A FastAPI server with two roles:
 ## Architecture
 
 ### Remote PAC source chain
-remote URL → Redis → local fallback file. Each layer is tried in order. Proxy injection happens at serving time via regex on `var proxy = '...'` — changing `PAC_PROXY` takes effect immediately.
+remote URL → Redis → local fallback file. Each layer is tried in order. Proxy injection happens at serving time via regex on `var proxy = '...'` — changing `PAC_PROXY` takes effect immediately. Fetched and cached bodies are sanity-checked for `FindProxyForURL` before use, so an upstream error page (a `200` HTML captive portal, say) counts as a miss and the bundled fallback is served instead.
 
 ### Flora PAC source chain
 Redis → APNIC → local fallback file (`fallback_ip_cn.json`). The expensive APNIC fetch (~30s) runs once; results are cached in Redis (7d TTL) and the fallback file. On each request, the cached IP data is fragmented and hashed with the requested `hash_base`/`mask_step`, then the proxy is injected via placeholder replacement.
