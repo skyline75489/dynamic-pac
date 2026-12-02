@@ -69,6 +69,10 @@ PROXY_PORT = int(os.getenv("PROXY_PORT", "8888"))
 PAC_PROXY = os.getenv("PAC_PROXY", "").strip()
 PROXY_MODE = os.getenv("PROXY_MODE", "gfwlist").strip().lower()
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
+# How long startup waits for the CONNECT proxy to bind. The proxy cannot bind
+# until the PAC rules are seeded, so this bounds a failure that would otherwise
+# hang startup forever and leave the process listening on nothing.
+PROXY_STARTUP_TIMEOUT = float(os.getenv("PROXY_STARTUP_TIMEOUT", "10"))
 
 if not PAC_PROXY:
     raise RuntimeError("PAC_PROXY environment variable is required")
@@ -111,17 +115,45 @@ def _minify_js(content: str) -> str:
     return rjsmin.jsmin(content)
 
 
+def _log_proxy_exit(task: asyncio.Task) -> None:
+    """Report a CONNECT proxy task that died on its own.
+
+    Startup no longer fails when the proxy is slow to bind, so an early exit
+    (e.g. the port is already taken) would otherwise only show up at shutdown.
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("CONNECT proxy stopped unexpectedly", exc_info=exc)
+
+
+# asyncio holds only weak references to tasks, so an unreferenced background
+# task can be garbage collected mid-flight. Keep strong references until done.
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    # Seed the gfwlist cache (blocks startup — the default source)
-    await seed_cache()
+    # Seed the gfwlist cache in the background. Blocking here meant a slow or
+    # unreachable upstream delayed startup by the full fetch timeout, and a
+    # failed seed blocked it forever. The PAC endpoints return 503 until the
+    # cache lands, and the CONNECT proxy's rule loop retries until it does.
+    _spawn(seed_cache())
 
     # Fetch Flora IP data and whitelist domains in background
-    asyncio.create_task(fetch_and_cache_ip_data())
-    asyncio.create_task(fetch_and_cache_domain_data())
+    _spawn(fetch_and_cache_ip_data())
+    _spawn(fetch_and_cache_domain_data())
 
     # Configure the proxy server's routing mode
     if PROXY_MODE == "whitelist":
@@ -144,18 +176,29 @@ async def _lifespan(_app: FastAPI):
         )
         logger.info("Proxy mode: gfwlist (whitelist direct, blocklist proxy)")
 
-    # Start the CONNECT proxy server
+    # Start the CONNECT proxy server. Its bind is gated on the PAC rules being
+    # seeded, so wait only for a bounded time: a failed seed must not keep the
+    # whole application from starting.
     proxy_ready = asyncio.Event()
-    proxy_task = asyncio.create_task(
+    proxy_task = _spawn(
         proxy_server.start(
             host="0.0.0.0",
             port=PROXY_PORT,
             ready_event=proxy_ready,
         ),
     )
-    await proxy_ready.wait()
+    proxy_task.add_done_callback(_log_proxy_exit)
 
-    logger.info("CONNECT proxy ready on port %d", PROXY_PORT)
+    try:
+        await asyncio.wait_for(proxy_ready.wait(), timeout=PROXY_STARTUP_TIMEOUT)
+    except TimeoutError:
+        logger.warning(
+            "CONNECT proxy not ready after %.0fs (PAC rules not seeded yet); "
+            "continuing — it will bind once a refresh succeeds",
+            PROXY_STARTUP_TIMEOUT,
+        )
+    else:
+        logger.info("CONNECT proxy ready on port %d", PROXY_PORT)
 
     yield
 
@@ -164,6 +207,10 @@ async def _lifespan(_app: FastAPI):
     try:
         await proxy_task
     except asyncio.CancelledError:
+        pass
+    except Exception:
+        # Already reported by _log_proxy_exit; a proxy failure must not break
+        # shutdown.
         pass
 
     if _redis is not None:

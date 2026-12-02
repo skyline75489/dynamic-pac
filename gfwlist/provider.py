@@ -77,8 +77,11 @@ async def _fetch_remote() -> str | None:
             resp.raise_for_status()
             logger.info("Fetched remote PAC (%d bytes)", len(resp.text))
             return resp.text
-    except Exception:
-        logger.exception("Remote fetch failed")
+    except Exception as e:
+        # Retries can be frequent while unseeded, so keep this to one line and
+        # leave the traceback for debug level.
+        logger.warning("Remote fetch failed: %s", e)
+        logger.debug("Remote fetch traceback", exc_info=True)
         return None
 
 
@@ -137,6 +140,10 @@ def get_rules() -> dict | None:
     the cached PAC may have a default/placeholder proxy like 127.0.0.1:1080.
     """
     if _cached_pac is None:
+        # Still empty, so an earlier seed attempt failed. Retry in the
+        # background: the CONNECT proxy's rule loop and /rules.json both come
+        # through here, which makes them the recovery path for a bad start.
+        _trigger_refresh()
         return None
 
     match = _RULES_RE.search(_cached_pac)
@@ -165,8 +172,12 @@ def get_rules() -> dict | None:
 # ---------------------------------------------------------------------------
 _cached_pac: str | None = None
 _cached_at: float = 0.0
-_seed_lock = asyncio.Lock()
+_last_refresh_attempt: float = 0.0
 _refresh_lock = asyncio.Lock()
+
+# Minimum spacing between retry attempts, so a burst of requests against an
+# empty cache cannot turn into a fetch storm. Startup seeding bypasses this.
+_MIN_REFRESH_INTERVAL = 5.0
 
 
 def _is_stale() -> bool:
@@ -179,36 +190,31 @@ def _is_stale() -> bool:
 # Source chain: Redis -> remote -> fallback
 # ---------------------------------------------------------------------------
 async def seed_cache() -> None:
-    """Seed the cache at startup. Must be awaited before serving traffic."""
-    global _cached_pac, _cached_at
+    """Seed the cache at startup.
 
-    async with _seed_lock:
-        # Try Redis first (another replica may have cached it)
-        content = await _read_redis()
-        if content is not None:
-            _cached_pac, _cached_at = content, time.monotonic()
-            logger.info("Cache seeded from Redis")
-            return
-
-        content = await _fetch_remote()
-        if content is not None:
-            _cached_pac, _cached_at = content, time.monotonic()
-            await _write_redis(content)
-            logger.info("Cache seeded from remote")
-            return
-
-        content = _load_fallback()
-        if content is not None:
-            _cached_pac, _cached_at = content, time.monotonic()
-            logger.info("Cache seeded from fallback")
-            return
-
-        logger.error("All sources exhausted — starting empty")
+    Delegates to the refresh path so that seeding and recovery are the same
+    code under the same lock: a seed that fails here is retried by any later
+    request instead of leaving the cache empty until the process restarts.
+    """
+    await _do_refresh()
 
 
 def _trigger_refresh() -> None:
-    if not _refresh_lock.locked():
+    """Schedule a background refresh unless one is running or just attempted."""
+    global _last_refresh_attempt
+
+    if _refresh_lock.locked():
+        return
+    now = time.monotonic()
+    if now - _last_refresh_attempt < _MIN_REFRESH_INTERVAL:
+        return
+    try:
         asyncio.create_task(_do_refresh())
+    except RuntimeError:
+        # No running event loop (sync caller); a later call will retry.
+        logger.debug("Cannot schedule PAC refresh: no running event loop")
+        return
+    _last_refresh_attempt = now
 
 
 async def _do_refresh() -> None:
@@ -234,6 +240,9 @@ async def _do_refresh() -> None:
         if content is not None:
             _cached_pac, _cached_at = content, time.monotonic()
             logger.warning("Remote and Redis failed — using local fallback")
+            return
+
+        logger.error("Refresh failed: all sources exhausted (keeping previous content)")
 
 
 # ---------------------------------------------------------------------------
@@ -243,9 +252,12 @@ def get_pac_content(proxy: str) -> str | None:
     """Return the remote PAC with proxy injected.
 
     Returns None if cache hasn't been seeded yet.
-    Triggers a background refresh if stale.
+    Triggers a background refresh if stale or still empty.
     """
     if _cached_pac is None:
+        # Never seeded (or the seed failed): retry in the background rather
+        # than staying 503 until the process restarts.
+        _trigger_refresh()
         return None
 
     if _is_stale():

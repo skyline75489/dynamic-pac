@@ -24,6 +24,8 @@ Redis → dnsmasq-china-list → local fallback file (`fallback_domains.json`). 
 
 All sources serve stale data during background refreshes — requests never block.
 
+Seeding runs as a background task at startup, so a slow or unreachable upstream never delays the server binding. A seed that fails entirely is retried: both `get_rules()` and `get_pac_content()` schedule a refresh when the cache is still empty, and the CONNECT proxy polls those every 2s until rules land. Seeding and refreshing share one lock, so retries cannot race a startup fetch. Until the cache lands, `/proxy.pac` and `/health` return 503 and the CONNECT proxy has not bound yet.
+
 ### CONNECT proxy (`proxy_server.py`)
 A standalone asyncio HTTP CONNECT proxy that runs as a sibling task to FastAPI. On each `CONNECT host:port` request, it does suffix matching against the same domain sets the PAC uses, then either:
 - **DIRECT** — opens a raw TCP tunnel to the destination
@@ -63,6 +65,7 @@ The CONNECT proxy itself does not expose an HTTP endpoint; clients point at `LIS
 | `LISTEN_PORT` | no | `8080` | FastAPI listen port |
 | `PROXY_PORT` | no | `8888` | CONNECT proxy listen port |
 | `PROXY_MODE` | no | `gfwlist` | CONNECT proxy routing mode: `gfwlist` or `whitelist` |
+| `PROXY_STARTUP_TIMEOUT` | no | `10` | Seconds startup waits for the CONNECT proxy to bind before serving anyway |
 | `FETCH_PROXY` | no | — | Proxy for fetching remote PAC URL and APNIC data |
 | `GFWLIST_CACHE_TTL` | no | `86400` | Seconds before remote PAC cache is stale |
 | `REDIS_URL` | no | — | Redis for durable caching (used by all three sources) |

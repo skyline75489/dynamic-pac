@@ -10,6 +10,7 @@ app.py and gfwlist/provider.py validate their env vars at import time, so
 those are stubbed before the import.
 """
 
+import asyncio
 import os
 import unittest
 from unittest.mock import patch
@@ -104,6 +105,33 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(body["source"], "remote")
         self.assertEqual(body["type"], "gfwlist")
         self.assertEqual(body["rules"], rules)
+
+
+class LifespanTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_completes_when_proxy_never_becomes_ready(self):
+        """A seed that never lands must not hang application startup.
+
+        The CONNECT proxy cannot bind until the PAC rules exist, so a bounded
+        wait is what keeps the HTTP endpoints (and /health) reachable.
+        """
+
+        async def never_ready(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        async def noop():
+            return None
+
+        with (
+            patch.object(app_module, "PROXY_STARTUP_TIMEOUT", 0.05),
+            patch.object(app_module, "seed_cache", new=noop),
+            patch.object(app_module, "fetch_and_cache_ip_data", new=noop),
+            patch.object(app_module, "fetch_and_cache_domain_data", new=noop),
+            patch.object(app_module.proxy_server, "start", new=never_ready),
+        ):
+            # A regression here hangs rather than fails, so bound it.
+            async with asyncio.timeout(5):
+                async with app_module._lifespan(app_module.app):
+                    pass
 
 
 if __name__ == "__main__":
