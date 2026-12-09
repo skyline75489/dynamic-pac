@@ -117,9 +117,8 @@ LRU caches up to 32 unique (hash_base, mask_step) combinations.
 ├── fallback_ip_cn.json            # China IP data offline fallback
 ├── fallback_domains.json          # Domain whitelist offline fallback
 ├── Dockerfile
-├── kaniko-build.sh / kaniko-build.yaml  # Kaniko image build
 ├── requirements.txt
-└── helm/dynamic-pac/              # Helm chart (templates + values)
+└── .helm/                         # werf/Helm chart (templates + values)
 ```
 
 ## Whitelist PAC matching logic
@@ -203,15 +202,13 @@ python -m unittest discover -v -p 'test_*.py'
 Uses `python:3.13-slim`. Exposes port 8080 (FastAPI) — 8888 (CONNECT proxy) is
 reachable but not declared — and runs as non-root `appuser`.
 
-Build & push scripts:
-
-- `build_and_push_image.sh` — local `podman build` + push to `localhost:5000`
-- `kaniko-build.sh` / `kaniko-build.yaml` — in-cluster Kaniko build (tags with
-  the short commit SHA and `:latest`, pushes to the zot registry)
+The image is built by CI with `werf build` and pushed to zot; there is no local
+build script and no in-cluster Kaniko job any more.
 
 ## Helm
 
-Chart at `helm/dynamic-pac/`. Key templates: `deployment.yaml`, `service.yaml`, `secret.yaml`.
+Chart at `.helm/`. Key templates: `deployment.yaml`, `service.yaml`,
+`service-lb.yaml`, `httproute.yaml`, `secret.yaml`.
 
 Tailscale values: `pacProxyTsAlt`, `tsClientCidrs` and `tsPassthroughEnabled`
 (the last one defaults to `"1"`, so the `.ts.net` → DIRECT passthrough rule

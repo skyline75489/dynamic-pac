@@ -1,0 +1,27 @@
+{{- if .Values.service.loadBalancer.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dynamic-pac.fullname" . }}-lb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dynamic-pac.labels" . | nindent 4 }}
+  {{- with .Values.service.loadBalancer.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: LoadBalancer
+  {{- if .Values.service.loadBalancer.ip }}
+  loadBalancerIP: {{ .Values.service.loadBalancer.ip | quote }}
+  {{- end }}
+  ports:
+    {{- if .Values.proxy.enabled }}
+    - port: {{ .Values.config.proxyPort | int }}
+      targetPort: proxy
+      protocol: TCP
+      name: proxy
+    {{- end }}
+  selector:
+    {{- include "dynamic-pac.selectorLabels" . | nindent 4 }}
+{{- end }}

@@ -1,0 +1,225 @@
+# CI/CD for dynamic-pac, run by OneDev's Kubernetes job executor.
+#
+#   Test          master + PRs        python -m unittest (what the old gitea
+#                                     "Test" job did)
+#   Chart Plan    master + PRs        werf plan, dry-run diff vs live release;
+#                                     only when .helm/ or werf.yaml changed
+#   Deploy        master only         build, push, converge; waits for Test
+#   Cleanup       nightly 04:00       prunes zot per werf.yaml cleanup policies
+#
+# Deploy authenticates as the fixed ServiceAccount ci/werf-deployer through the
+# project job secret werf-kubeconfig (plain YAML kubeconfig, branch master
+# only). See deploy/rbac/deployer-role.yaml for why, and
+# k8s-experiments/common/k3s/manifests/onedev-ci/deployer.yaml for the shared
+# half of that identity.
+version: 53
+jobs:
+  - name: Test
+    steps:
+      - !CheckoutStep
+        name: Checkout code
+        cloneCredential: !DefaultCredential {}
+        cloneDepth: 1
+        condition: SUCCESSFUL
+
+      - !CommandStep
+        name: Unit tests
+        runInContainer: true
+        # Dependencies are baked in by deploy/ci/Dockerfile, so this job needs
+        # no network. Bump that image's tag when requirements.txt changes --
+        # kubelet caches by tag.
+        image: library/pac-ci:1
+        interpreter: !PosixInterpreter
+          shell: sh
+          commands: |
+            set -e
+            cd /onedev-build/work
+            # app.py and gfwlist/provider.py validate these at import time, so
+            # they must be set before the tests import anything.
+            export REMOTE_PAC_URL="http://unused.invalid/proxy.pac"
+            export PAC_PROXY="SOCKS5 127.0.0.1:1080; DIRECT;"
+            python -m unittest discover -v -p 'test_*.py'
+        useTTY: false
+        runAs: '0:0'
+        condition: SUCCESSFUL
+    retryCondition: never
+    timeout: 900
+    triggers:
+      # master pushes, and any pull request targeting master. Feature-branch
+      # pushes alone do not run CI -- open a PR to get a build.
+      - !BranchUpdateTrigger
+        branches: master
+        userMatch: anyone
+      - !PullRequestUpdateTrigger
+        branches: master
+
+  - name: Chart Plan
+    steps:
+      - !CheckoutStep
+        name: Checkout code
+        cloneCredential: !DefaultCredential {}
+        cloneDepth: 1
+        condition: SUCCESSFUL
+
+      - !CommandStep
+        name: werf plan
+        runInContainer: true
+        image: library/werf:3.14.0-r2
+        envVars:
+          - name: KUBECONFIG_DATA
+            value: '@secret:werf-kubeconfig@'
+        interpreter: !PosixInterpreter
+          shell: sh
+          commands: |
+            set -e
+            export WERF_BUILDAH_MODE=native-chroot
+            export WERF_BUILDAH_STORAGE_DRIVER=vfs
+            export WERF_SYNCHRONIZATION=:local
+            export WERF_REPO=192.168.1.3:5000/library/dynamic-pac
+            export WERF_LOG_PRETTY=false
+            export TMPDIR=/onedev-build/tmp
+            export NO_PROXY=127.0.0.1,localhost,192.168.1.0/24,.svc,.cluster.local
+            mkdir -p "$TMPDIR"
+            # 077 only while writing the kubeconfig; the build must run with a
+            # normal umask or pip/npm install the app as 0600/0700 and the
+            # non-root runtime user cannot read its own dependencies.
+            ( umask 077; printf '%s\n' "$KUBECONFIG_DATA" > "$TMPDIR/kubeconfig" )
+            umask 022
+            export KUBECONFIG="$TMPDIR/kubeconfig"
+            grep -q 'server:' "$KUBECONFIG" || { echo "the werf-kubeconfig secret does not look like a kubeconfig"; exit 1; }
+            cd /onedev-build/work
+            werf plan --insecure-registry
+        useTTY: false
+        runAs: '0:0'
+        condition: SUCCESSFUL
+    retryCondition: never
+    timeout: 1800
+    triggers:
+      - !BranchUpdateTrigger
+        branches: master
+        paths: '.helm/** werf.yaml'
+        userMatch: anyone
+      - !PullRequestUpdateTrigger
+        branches: master
+        paths: '.helm/** werf.yaml'
+
+  - name: Deploy
+    steps:
+      - !CheckoutStep
+        name: Checkout code
+        cloneCredential: !DefaultCredential {}
+        condition: SUCCESSFUL
+
+      - !CommandStep
+        name: werf build
+        runInContainer: true
+        image: library/werf:3.14.0-r2
+        interpreter: !PosixInterpreter
+          shell: sh
+          commands: |
+            set -e
+            export WERF_BUILDAH_MODE=native-chroot
+            export WERF_BUILDAH_STORAGE_DRIVER=vfs
+            export WERF_SYNCHRONIZATION=:local
+            export WERF_REPO=192.168.1.3:5000/library/dynamic-pac
+            export WERF_LOG_PRETTY=false
+            export TMPDIR=/onedev-build/tmp
+            # npm ci and the apk mirror rewrites in the Dockerfile need a route
+            # out; the runtime pods deliberately have none.
+            export HTTP_PROXY=http://192.168.1.208:8888
+            export HTTPS_PROXY=http://192.168.1.208:8888
+            export NO_PROXY=127.0.0.1,localhost,192.168.1.0/24,.svc,.cluster.local
+            mkdir -p "$TMPDIR"
+            cd /onedev-build/work
+            werf build \
+              --insecure-registry \
+              --save-build-report \
+              --build-report-path /onedev-build/build-report.json
+        useTTY: false
+        runAs: '0:0'
+        condition: SUCCESSFUL
+
+      - !CommandStep
+        name: werf converge
+        runInContainer: true
+        image: library/werf:3.14.0-r2
+        envVars:
+          - name: KUBECONFIG_DATA
+            value: '@secret:werf-kubeconfig@'
+        interpreter: !PosixInterpreter
+          shell: sh
+          commands: |
+            set -e
+            export WERF_BUILDAH_MODE=native-chroot
+            export WERF_BUILDAH_STORAGE_DRIVER=vfs
+            export WERF_SYNCHRONIZATION=:local
+            export WERF_REPO=192.168.1.3:5000/library/dynamic-pac
+            export WERF_LOG_PRETTY=false
+            export TMPDIR=/onedev-build/tmp
+            export NO_PROXY=127.0.0.1,localhost,192.168.1.0/24,.svc,.cluster.local
+            mkdir -p "$TMPDIR"
+            # 077 only while writing the kubeconfig; the build must run with a
+            # normal umask or pip/npm install the app as 0600/0700 and the
+            # non-root runtime user cannot read its own dependencies.
+            ( umask 077; printf '%s\n' "$KUBECONFIG_DATA" > "$TMPDIR/kubeconfig" )
+            umask 022
+            export KUBECONFIG="$TMPDIR/kubeconfig"
+            grep -q 'server:' "$KUBECONFIG" || { echo "the werf-kubeconfig secret does not look like a kubeconfig"; exit 1; }
+            cd /onedev-build/work
+            werf converge \
+              --insecure-registry \
+              --use-build-report \
+              --build-report-path /onedev-build/build-report.json
+        useTTY: false
+        runAs: '0:0'
+        condition: SUCCESSFUL
+    retryCondition: never
+    timeout: 1800
+    jobDependencies:
+      - jobName: Test
+        requireSuccessful: true
+    triggers:
+      - !BranchUpdateTrigger
+        branches: master
+        userMatch: anyone
+
+  - name: Cleanup Images
+    steps:
+      - !CheckoutStep
+        name: Checkout code with history
+        cloneCredential: !DefaultCredential {}
+        # No cloneDepth: cleanup walks git history to decide what to keep.
+        condition: SUCCESSFUL
+
+      - !CommandStep
+        name: werf cleanup
+        runInContainer: true
+        image: library/werf:3.14.0-r2
+        envVars:
+          - name: KUBECONFIG_DATA
+            value: '@secret:werf-kubeconfig@'
+        interpreter: !PosixInterpreter
+          shell: sh
+          commands: |
+            set -e
+            export WERF_BUILDAH_MODE=native-chroot
+            export WERF_BUILDAH_STORAGE_DRIVER=vfs
+            export WERF_SYNCHRONIZATION=:local
+            export WERF_REPO=192.168.1.3:5000/library/dynamic-pac
+            export WERF_LOG_PRETTY=false
+            export TMPDIR=/onedev-build/tmp
+            export NO_PROXY=127.0.0.1,localhost,192.168.1.0/24,.svc,.cluster.local
+            mkdir -p "$TMPDIR"
+            umask 077
+            printf '%s\n' "$KUBECONFIG_DATA" > "$TMPDIR/kubeconfig"
+            export KUBECONFIG="$TMPDIR/kubeconfig"
+            cd /onedev-build/work
+            werf cleanup --insecure-registry
+        useTTY: false
+        runAs: '0:0'
+        condition: SUCCESSFUL
+    retryCondition: never
+    timeout: 1800
+    triggers:
+      - !ScheduleTrigger
+        cronExpression: '0 0 4 * * ?'

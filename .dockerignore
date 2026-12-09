@@ -1,0 +1,8 @@
+# Build context: keep CI/delivery config out of the runtime image.
+.git
+.helm
+werf.yaml
+.onedev-buildspec.yml
+deploy
+tests
+test_*.py

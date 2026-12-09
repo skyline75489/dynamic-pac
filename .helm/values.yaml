@@ -1,0 +1,104 @@
+replicaCount: 2
+imagePullSecrets: []
+nameOverride: ''
+fullnameOverride: ''
+config:
+  pacProxy: SOCKS5 192.168.1.204:1080; SOCKS5 192.168.1.205:1080; DIRECT;
+  remotePacUrl: https://raw.githubusercontent.com/petronny/gfwlist2pac/refs/heads/master/gfwlist.pac
+  fetchProxy: socks5://naiveproxy.naiveproxy:1080
+  cacheTtl: '86400'
+  redisUrl: redis://192.168.1.3:6379
+  fallbackPacPath: fallback.pac
+  proxyPort: '8888'
+  proxyMode: whitelist
+  gfwlistCacheTtl: '86400'
+serviceAccount:
+  create: true
+  automount: true
+  annotations: {}
+  name: ''
+podAnnotations: {}
+podLabels: {}
+podSecurityContext:
+  fsGroup: 1000
+priorityClassName: ''
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop:
+    - ALL
+runtimeClassName: ''
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+  labels: {}
+  ipFamilies: []
+  ipFamilyPolicy: ''
+  loadBalancer:
+    enabled: true
+    ip: 192.168.1.208
+proxy:
+  enabled: true
+deployment:
+  labels: {}
+resources:
+  requests:
+    cpu: 10m
+    memory: 128Mi
+  limits:
+    cpu: 100m
+    memory: 256Mi
+livenessProbe:
+  enabled: true
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+  successThreshold: 1
+readinessProbe:
+  enabled: false
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+  successThreshold: 1
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 80
+volumes: []
+volumeMounts: []
+extraArgs: []
+extraEnv: []
+extraEnvFrom: []
+nodeSelector: {}
+tolerations:
+- key: cpu-tier
+  operator: Equal
+  value: weak
+  effect: PreferNoSchedule
+affinity: {}
+topologySpreadConstraints: {}
+terminationGracePeriodSeconds: 30
+initContainers: []
+hostIPC: false
+hostPID: false
+hostNetwork: false
+extraObjects: []
+podSchedulerName: ''
+updateStrategy:
+  type: Recreate
+httproute:
+  enabled: true
+  gatewayName: shared-gateway
+  gatewayNamespace: default
+  sectionName: ''
+  path: /proxy.pac
+  hostnames:
+  - 192.168.1.200
+  - 192.168.1.200.nip.io
+  filters: []

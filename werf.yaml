@@ -1,0 +1,27 @@
+# werf project for dynamic-pac.
+#
+# Builds the image from this repository's Dockerfile and deploys the chart in
+# .helm/ as a single Helm release (the chart used to live in the k8s-experiments
+# GitOps repo).
+project: dynamic-pac
+configVersion: 1
+
+deploy:
+  # Same release name and namespace the nelm release already used, so werf
+  # upgraded it in place rather than creating a second one. This app already
+  # had its own namespace, so no cutover was needed.
+  helmRelease: dynamic-pac
+  namespace: dynamic-pac
+
+cleanup:
+  keepImagesBuiltWithinLastNHours: 24
+  keepPolicies:
+    - references:
+        branch: /.*/
+      imagesPerReference:
+        last: 2
+
+---
+image: dynamic-pac
+context: .
+dockerfile: Dockerfile

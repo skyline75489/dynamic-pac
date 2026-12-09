@@ -2,17 +2,32 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "dynamic-pac.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "dynamic-pac.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   type: {{ .Values.service.type }}
+  {{- with .Values.service.ipFamilies }}
+  ipFamilies:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.service.ipFamilyPolicy }}
+  ipFamilyPolicy: {{ . | quote }}
+  {{- end }}
   ports:
     - port: {{ .Values.service.port }}
       targetPort: http
       protocol: TCP
       name: http
     {{- if .Values.proxy.enabled }}
-    - port: {{ .Values.proxy.port }}
+    - port: {{ .Values.config.proxyPort | int }}
       targetPort: proxy
       protocol: TCP
       name: proxy
